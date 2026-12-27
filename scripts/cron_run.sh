@@ -89,6 +89,13 @@ if ! flock -n 9; then
     exit 0
 fi
 
+# A full disk stopped every run from 2026-12-07 to 12-27. Check before starting, so the message says why.
+free_mb=$(df -Pm "$RECON_HOME" | awk 'NR==2 {print $4}')
+if [ "${free_mb:-0}" -lt "${RECON_MIN_FREE_MB:-1024}" ]; then
+    alert "RECON did not run: the server disk is full (${free_mb:-0} MB free). Space must be cleared first."
+    exit 1
+fi
+
 TODAY=$(date +%Y-%m-%d)
 RUN="${RUN_ID:-$TODAY}"
 BRIEF="$RECON_HOME/briefs/$RUN/07_daily_brief.md"
@@ -165,6 +172,17 @@ if [ "$PIPELINE" != "bash" ] && [ "${used_bash:-0}" != 1 ] && [ -z "$RUN_ID" ] &
     undelivered=1
     alert "RECON daily brief for $TODAY was written but Telegram delivery failed or was partial (run.json delivery.telegram false). Brief: $BRIEF
 Log: $DAY_LOG"
+fi
+# One message when a social feed goes down and one when it is back, not one a day.
+if [ -z "$RUN_ID" ]; then
+    for feed in twitter reddit; do
+        mark="$RECON_HOME/logs/.feed_down_$feed"
+        if head -c 600 "$RECON_HOME/data-sources/$feed/latest.md" 2>/dev/null | grep -q "SOURCE UNAVAILABLE"; then
+            [ -f "$mark" ] || { alert "RECON: the $feed feed is down. $(sed -n '/SOURCE UNAVAILABLE/{n;p;q}' "$RECON_HOME/data-sources/$feed/latest.md" | cut -c1-300)"; touch "$mark"; }
+        elif [ -f "$mark" ]; then
+            rm -f "$mark"; alert "RECON: the $feed feed is back."
+        fi
+    done
 fi
 # Run record for the RUBRIC recon page (read-only on the run files; failure is not fatal)
 python3 "$RECON_HOME/recon/export.py" >/dev/null 2>&1 || echo "[$(stamp)] export.py failed (non-fatal)"

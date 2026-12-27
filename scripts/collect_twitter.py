@@ -128,6 +128,19 @@ def fmt_tweet(t, include_user: bool = False) -> str:
     return f"- [{when}] ({' '.join(eng)}) {rt}{who}{text} {url}".rstrip()
 
 
+async def account_problem(api) -> str:
+    """Why X refuses us, in one line, read from twscrape's own account record ("" when it has none)."""
+    try:
+        for a in await api.pool.get_all():
+            if a.error_msg:
+                return f"X refused the account {a.username}: {a.error_msg}"
+            if not a.active:
+                return f"the X account {a.username} is no longer active"
+    except Exception:
+        pass
+    return ""
+
+
 def write_not_configured(reason: str) -> None:
     OUTPUT_FILE.parent.mkdir(parents=True, exist_ok=True)
     now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
@@ -156,7 +169,8 @@ async def run() -> int:
     accounts = await api.pool.accounts_info()
     active = [a for a in accounts if a.get("active")]
     if not active:
-        write_not_configured(f"No active X account in {DB_PATH} ({len(accounts)} stored, 0 active).")
+        why = await account_problem(api)
+        write_not_configured(why or f"No active X account in {DB_PATH} ({len(accounts)} stored, 0 active).")
         log(f"no active accounts in {DB_PATH}; wrote SOURCE UNAVAILABLE")
         return 0
     log(f"twscrape: {len(active)} active account(s), db={DB_PATH}")
@@ -175,7 +189,7 @@ async def run() -> int:
         f"## Source: twscrape via X internal API ({len(active)} account(s))",
         "",
     ]
-    fetched = failed = skipped = 0
+    fetched = failed = skipped = n_tweets = 0
     stopped_early = False
 
     def out_of_time() -> bool:
@@ -219,6 +233,7 @@ async def run() -> int:
                     lines.append(fmt_tweet(t))
                 lines.append("")
                 fetched += 1
+                n_tweets += len(tweets)
             except Exception as e:  # NoAccountError, network, parsing changes
                 name = type(e).__name__
                 if name == "NoAccountError":
@@ -256,6 +271,14 @@ async def run() -> int:
     lines.append(f"<!-- twitter: {fetched} accounts fetched, {failed} failed, {skipped} skipped"
                  f"{', stopped early (time/limit)' if stopped_early else ''} -->")
     OUTPUT_FILE.parent.mkdir(parents=True, exist_ok=True)
+    # twscrape returns an empty list, not an error, when X refuses a request. A whole run without one tweet is a
+    # broken source (2026-12-02..06: "104/112 fetched", 0 tweets), so say so instead of listing empty accounts.
+    problem = await account_problem(api)
+    if n_tweets == 0 and (fetched > 0 or problem):
+        why = problem or f"X answered for {fetched} accounts but returned no tweets (reader out of date or account blocked)"
+        write_not_configured(why)
+        log(f"Twitter: SOURCE UNAVAILABLE, 0 tweets; {why}")
+        return 0
     if fetched == 0 and OUTPUT_FILE.exists() and OUTPUT_FILE.stat().st_size > 2000 and "SOURCE UNAVAILABLE" not in OUTPUT_FILE.read_text(encoding="utf-8", errors="ignore")[:400]:
         # Nothing fetched (rate limit) but a real pull exists on disk: keep it, mark it stale.
         prev = OUTPUT_FILE.read_text(encoding="utf-8", errors="ignore")
@@ -267,7 +290,7 @@ async def run() -> int:
         return 0
     OUTPUT_FILE.write_text("\n".join(lines) + "\n", encoding="utf-8")
     log(f"Twitter: {fetched}/{total} accounts fetched ({failed} failed, {skipped} skipped"
-        f"{', stopped early' if stopped_early else ''})")
+        f", {n_tweets} tweets{', stopped early' if stopped_early else ''})")
     return 0
 
 
