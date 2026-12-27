@@ -109,5 +109,42 @@ class Twitter(unittest.TestCase):
         self.assertNotIn("SOURCE UNAVAILABLE", out)
 
 
+class OfficialX(unittest.TestCase):
+    def go(self, get, runs=1, handles=120):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(ct, "OUTPUT_FILE", Path(d) / "latest.md"), \
+                mock.patch.object(ct, "load_seeds", lambda: {"vc": [f"Handle{i:07d}" for i in range(handles)]}), \
+                mock.patch.object(ct, "load_id_cache", lambda: {"handle0000001": 7}):
+            for _ in range(runs):
+                ct.run_official("tok", get=get)
+            return (Path(d) / "latest.md").read_text(encoding="utf-8")
+
+    def test_queries_fit_and_cover_every_handle(self):
+        hs = [f"Handle{i:07d}" for i in range(112)]
+        qs = ct.official_queries(hs)
+        self.assertTrue(all(len(q) <= 512 and q.count("(") == q.count(")") == 1 for q in qs))
+        self.assertTrue(all(sum(f"from:{h}" in q for q in qs) == 1 for h in hs))
+
+    def test_posts_and_daily_cap_hold_across_reruns(self):
+        asked = []
+
+        def get(tok, p):
+            asked.append(p["max_results"])
+            return {"data": [{"id": "9", "author_id": "7", "text": "big news", "created_at": "2026-12-27T01:00:00.000Z",
+                              "public_metrics": {"like_count": 5}}]}
+        out = self.go(get, runs=3)
+        self.assertEqual(sum(asked), 50)
+        self.assertIn("### @Handle0000001", out)
+        self.assertIn("https://x.com/Handle0000001/status/9", out)
+
+    def test_no_credit_is_named_and_stops(self):
+        calls = []
+
+        def get(tok, p):
+            calls.append(1)
+            raise urllib.error.HTTPError("u", 402, "x", {}, None)
+        self.assertIn("no credits left", self.go(get)[:400])
+        self.assertEqual(len(calls), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

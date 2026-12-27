@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """
-RECON Twitter/X collection via twscrape (account-backed, no browser, no paid API).
+RECON Twitter/X collection. With RECON_X_BEARER_TOKEN set it uses the official X API (pay per post read, hard daily
+cap); without it, twscrape (account-backed). The burner account behind twscrape was suspended in December 2026.
 
 Reads config/twitter_seeds.yaml, pulls the latest tweets for each handle through X's
 internal API using the burner account(s) stored in the twscrape database, and writes
@@ -14,6 +15,8 @@ Setup (once, by a human, never by a script):
        and paste "auth_token=...; ct0=..." when prompted.
 
 Environment:
+    RECON_X_BEARER_TOKEN      official X API app token (console.x.com); turns the official route on
+    RECON_X_DAILY_POSTS       most posts read, so paid for, per day (default 50 = $0.25 a day at $0.005 a post)
     RECON_HOME                repo root
     RECON_TWSCRAPE_DB         accounts db (default ~/.recon_twscrape.db)
     RECON_TWITTER_PER_CAT     handles per category (default 8)
@@ -149,10 +152,96 @@ def write_not_configured(reason: str) -> None:
         f"## {now}\n"
         "## SOURCE UNAVAILABLE TODAY\n"
         f"{reason}\n"
-        "Setup: log in to x.com as the burner account, copy the auth_token and ct0 cookies, then run\n"
-        "  twscrape --db $RECON_TWSCRAPE_DB add_cookie <name>\n",
+        "Setup: put an official X API token in the env file as RECON_X_BEARER_TOKEN.\n",
         encoding="utf-8",
     )
+
+
+def official_queries(handles: list[str]) -> list[str]:
+    """`from:` searches covering the handles, each within the 512 characters recent search allows."""
+    tail, out, cur = ") -is:retweet -is:reply", [], ""
+    for h in handles:
+        more = f"{cur} OR from:{h}" if cur else f"(from:{h}"
+        if len(more + tail) > 512:
+            out.append(cur + tail)
+            more = f"(from:{h}"
+        cur = more
+    return out + [cur + tail] if cur else out
+
+
+def x_get(token: str, params: dict) -> dict:
+    import urllib.parse
+    import urllib.request
+    req = urllib.request.Request("https://api.x.com/2/tweets/search/recent?" + urllib.parse.urlencode(params),
+                                 headers={"Authorization": f"Bearer {token}", "User-Agent": "recon-brief/2.0"})
+    with urllib.request.urlopen(req, timeout=25) as r:
+        return json.loads(r.read())
+
+
+def run_official(token: str, get=x_get) -> int:
+    """The most relevant posts of the last day from the seed accounts. Every post returned is billed, so posts asked
+    for never exceed the daily cap, across re-runs on the same day too, and nothing is retried."""
+    from types import SimpleNamespace
+    import urllib.error
+    now = datetime.now(timezone.utc)
+    cap = int(os.environ.get("RECON_X_DAILY_POSTS", "50"))
+    spent_file = OUTPUT_FILE.parent / "x_api_posts.json"
+    try:
+        spent = json.loads(spent_file.read_text())
+    except (OSError, ValueError):
+        spent = {}
+    today = now.strftime("%Y-%m-%d")
+    used = int(spent.get(today, 0))
+    if used + 10 > cap and OUTPUT_FILE.exists():
+        log(f"Twitter: daily cap reached ({used}/{cap} posts); kept today's pull on disk")
+        return 0
+    seeds, names = load_seeds(), {v: k for k, v in load_id_cache().items()}
+    case = {h.lower(): h for hs in seeds.values() for h in hs}
+    queries = official_queries([h for hs in seeds.values() for h in hs])
+    k = now.toordinal() % len(queries) if queries else 0  # the cap can leave a query out; a different one each day
+    posts: dict[str, list] = {}
+    n, error = 0, ""
+    for q in queries[k:] + queries[:k]:
+        if used + 10 > cap:
+            break
+        used += 10  # reserved before the call: a lost answer may still be billed
+        OUTPUT_FILE.parent.mkdir(parents=True, exist_ok=True)
+        spent_file.write_text(json.dumps({today: used}))
+        try:
+            data = get(token, {"query": q, "max_results": 10, "sort_order": "relevancy",
+                               "start_time": (now - timedelta(hours=24)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                               "tweet.fields": "created_at,public_metrics,author_id"}).get("data") or []
+        except urllib.error.HTTPError as e:
+            error = {401: "the token is wrong or expired", 402: "no credits left on the X account",
+                     403: "the X app has no access to search", 429: "rate limit"}.get(e.code, f"HTTP {e.code}")
+            break
+        except Exception as e:
+            error = type(e).__name__
+            continue
+        for t in data:
+            handle = names.get(int(t.get("author_id") or 0), "")
+            handle = case.get(handle, handle) or "i"  # x.com/i/status/<id> opens any post
+            m = t.get("public_metrics") or {}
+            posts.setdefault(handle, []).append(SimpleNamespace(
+                date=datetime.fromisoformat(t["created_at"].replace("Z", "+00:00")), likeCount=m.get("like_count"),
+                retweetCount=m.get("retweet_count"), replyCount=m.get("reply_count"), user=None,
+                rawContent=t.get("text", ""), url=f"https://x.com/{handle}/status/{t['id']}"))
+            n += 1
+    if not n:
+        write_not_configured(f"The official X API returned no posts ({error or 'no error given'}).")
+        log(f"Twitter: SOURCE UNAVAILABLE, official X API: {error or 'no posts'}")
+        return 0
+    lines = ["# Twitter/X Intelligence", f"## {now.strftime('%Y-%m-%d %H:%M UTC')}", "## Source: official X API", ""]
+    for cat, handles in list(seeds.items()) + [("other", ["i"])]:
+        if any(h in posts for h in handles):
+            lines.append(f"\n---\n## {cat.upper().replace('_', ' ')}\n")
+        for h in handles:
+            if h in posts:
+                lines += [f"### @{h} ({len(posts[h])} tweets in 24 h)", *map(fmt_tweet, posts[h]), ""]
+    OUTPUT_FILE.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    log(f"Twitter: {n} posts from {len(posts)} accounts, official X API ({used}/{cap} of today's cap"
+        f"{', stopped: ' + error if error else ''})")
+    return 0
 
 
 async def run() -> int:
@@ -298,7 +387,8 @@ def main() -> int:
     if not SEEDS_FILE.exists():
         write_not_configured(f"seeds file missing: {SEEDS_FILE}")
         return 0
-    return asyncio.run(run())
+    token = os.environ.get("RECON_X_BEARER_TOKEN", "").strip()
+    return run_official(token) if token else asyncio.run(run())
 
 
 if __name__ == "__main__":
