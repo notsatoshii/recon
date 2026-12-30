@@ -57,9 +57,9 @@ SLIM_DISABLE = ("apps", "browser_use", "computer_use", "image_generation", "mult
 TIERS = ("fast", "analyst", "synth", "lens")
 
 DEFAULT_CODEX = {
-    "fast": ("gpt-5.6-luna", "low"),
-    "analyst": ("gpt-5.6-terra", "medium"),
-    "synth": ("gpt-5.6-sol", "high"),
+    "fast": ("gpt-6-luna", "low"),
+    "analyst": ("gpt-6.1-terra", "medium"),
+    "synth": ("gpt-6.2-sol", "high"),
 }
 DEFAULT_CLAUDE = {
     "fast": "claude-haiku-4-5-20251001",
@@ -123,11 +123,61 @@ def provider_name() -> str:
     return p
 
 
+# OpenAI retires models without notice (gpt-5.6-terra and -sol went between 2026-12-28 and 12-29, and two briefs were
+# lost). When Codex says a model is gone, the newest listed model of the same family takes over for this process.
+_REPLACED: dict[str, str] = {}
+MODEL_GONE = ("model_not_found", "model is not supported", "model does not exist")
+
+
+def _events_error(ndjson: str) -> str:
+    """The reason in Codex's `--json` events. It is printed there, not on stderr."""
+    found = ""
+    for line in ndjson.splitlines():
+        try:
+            ev = json.loads(line)
+        except (ValueError, TypeError):
+            continue
+        if isinstance(ev, dict) and ev.get("type") in ("error", "turn.failed"):
+            err = ev.get("error")
+            found = str(ev.get("message") or (err.get("message") if isinstance(err, dict) else err) or found)
+    return found
+
+
+def _version(slug: str) -> tuple[int, ...]:
+    m = re.search(r"gpt-(\d+(?:\.\d+)*)", slug)
+    return tuple(int(x) for x in m.group(1).split(".")) if m else (0,)
+
+
+def replacement_model(gone: str, exclude: set[str] | None = None) -> str | None:
+    """Newest visible model of the same family (sol, terra, luna), else the newest luna, from Codex's own list."""
+    home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    try:
+        models = json.loads((home / "models_cache.json").read_text(encoding="utf-8"))["models"]
+    except (OSError, ValueError, KeyError):
+        return None
+    skip = {gone} | (exclude or set())
+    slugs = [m["slug"] for m in models if m.get("visibility") == "list" and m.get("slug") not in skip]
+    for family in (gone.rsplit("-", 1)[-1], "luna"):
+        same = sorted((s for s in slugs if s.endswith("-" + family)), key=_version)
+        if same:
+            return same[-1]
+    return None
+
+
 def codex_model(tier: str) -> tuple[str, str]:
+    model, effort = _configured_model(tier)
+    seen = set()
+    while model in _REPLACED and model not in seen:
+        seen.add(model)
+        model = _REPLACED[model]
+    return model, effort
+
+
+def _configured_model(tier: str) -> tuple[str, str]:
     if tier == "lens":
         # The SYNTH model (whatever RECON_MODEL_SYNTH says) at medium effort: what the spread probe measured
         # as p3. Not sol at high effort, which no probe measured (phase-c-spec §15.0, §16).
-        return (os.environ.get("RECON_MODEL_LENS") or codex_model("synth")[0],
+        return (os.environ.get("RECON_MODEL_LENS") or _configured_model("synth")[0],
                 os.environ.get("RECON_EFFORT_LENS") or "medium")
     model, effort = DEFAULT_CODEX[tier]
     model = os.environ.get(f"RECON_MODEL_{tier.upper()}", model)
@@ -225,7 +275,13 @@ def _call_codex(prompt: str, tier: str, schema_path: str | None) -> tuple[str, d
         usage = _extract_usage(proc.stdout)
         diag = (proc.stderr or "")[-2000:]
         if proc.returncode != 0 and not text:
-            raise LLMError(f"codex exit {proc.returncode}: {diag.strip()[:500]}")
+            why = _events_error(proc.stdout) or diag.strip()
+            if any(m in why for m in MODEL_GONE):
+                new = replacement_model(model, set(_REPLACED))
+                if new:
+                    _REPLACED[model] = new
+                    why = f"{model} is retired, using {new}: {why}"
+            raise LLMError(f"codex exit {proc.returncode}: {why[:500]}")
         return text, usage, diag
 
 
@@ -494,9 +550,11 @@ def ask_ex(prompt: str, tier: str = "analyst", persona_path: str | None = None,
                     "model": model, "provider": provider, "tier": tier,
                     "prompt_bytes": len(full_prompt.encode("utf-8"))}
 
-        last_err = diag.strip()[-300:] or "empty output"
+        last_err = diag.strip()[:300] or "empty output"
+        if provider == "codex":
+            model = codex_model(tier)[0]  # the next attempt may use a replacement
         _log(agent or "", tier, model, provider, len(full_prompt), 0, elapsed, usage,
-             note=(note + " " if note else "") + f"attempt={attempt} FAILED: {last_err[:120]!r}")
+             note=(note + " " if note else "") + f"attempt={attempt} FAILED: {last_err[:240]!r}")
         if on_failed_attempt is not None:
             on_failed_attempt({"attempt": attempt, "error": last_err, "seconds": elapsed, "usage": usage or {},
                                "model": model, "tier": tier})

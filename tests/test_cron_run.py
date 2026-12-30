@@ -27,6 +27,8 @@ d = home / "briefs" / run
 with (home / "calls.log").open("a") as f:
     f.write(" ".join(args) + "\n")
 mode = os.environ["FAKE_MODE"]
+if mode == "no_ai":   # every AI call fails: no takes, no brief, also on --resume and --restore-state
+    sys.exit(1)
 if "--resume" in args:
     (d / "run.json").write_text("{}")
     sys.exit(0)
@@ -92,6 +94,18 @@ class CronRunTests(unittest.TestCase):
         rc, log, calls = self.run_cron("delivered", args=(), **self.TG)
         self.assertEqual((rc, len(calls)), (0, 1), log)
         self.assertNotIn("ALERT:", log)
+
+    def test_failed_bash_fallback_leaves_no_trace_in_memory(self):
+        for d in ("agent_memory", "agent_state"):
+            (self.tmp / "config" / d).mkdir(parents=True)
+            (self.tmp / "config" / d / "trader.md").write_text("good")
+        (self.tmp / "scripts" / "run_recon.sh").write_text(
+            'for d in agent_memory agent_state; do echo "[ERROR] junk" > "$RECON_HOME/config/$d/trader.md"; done; exit 1\n')
+        rc, log, _ = self.run_cron("no_ai", args=("--no-telegram",))
+        self.assertEqual(rc, 1, log)
+        self.assertIn("put back", log)
+        for d in ("agent_memory", "agent_state"):
+            self.assertEqual((self.tmp / "config" / d / "trader.md").read_text(), "good")
 
     def test_undelivered_tagged_or_quiet_run_does_not_alert(self):
         for args in (("--run-id", "t1"), ("--no-telegram",)):

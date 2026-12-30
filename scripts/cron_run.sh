@@ -137,8 +137,17 @@ else
         else
             echo "[$(stamp)] orchestrator --resume exit $rc, no takes: restoring memory, then run_recon.sh --skip-collect"
             python3 "$RECON_HOME/recon/orchestrator.py" "${RESUME_ARGS[@]}" --restore-state || echo "[$(stamp)] --restore-state failed (exit $?)"
+            # The bash pipeline writes agent memory even when every AI call failed (2026-12-29 and 30: error text and
+            # empty lessons in the memory files). Keep a copy and put it back when no brief lands.
+            keep=$(mktemp -d) && cp -a "$RECON_HOME/config/agent_memory" "$RECON_HOME/config/agent_state" "$keep/" 2>/dev/null
             timeout --kill-after=120 2h /bin/bash "$RECON_HOME/scripts/run_recon.sh" --skip-collect "$@"; rc=$?
             used_bash=1
+            if ! brief_landed && [ -d "$keep/agent_memory" ] && [ -d "$keep/agent_state" ]; then
+                cp -a "$keep/agent_memory/." "$RECON_HOME/config/agent_memory/"
+                cp -a "$keep/agent_state/." "$RECON_HOME/config/agent_state/"
+                echo "[$(stamp)] no brief from the bash pipeline: agent memory and state put back"
+            fi
+            [ -n "$keep" ] && rm -rf "$keep"
         fi
     fi
 fi
